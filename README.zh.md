@@ -39,6 +39,14 @@
 
 带认证的请求（写操作，以及 `PUBLIC_DIR_LIST=false` 时的目录列表请求）仍然需要携带 `Authorization` 请求头。
 
+### 缓存
+
+文件可以在原路径覆盖，所以客户端每次使用前都要向服务器确认：
+
+- 文件（含目录下的 `index.html`）：`Cache-Control: no-cache`，带 `Last-Modified` 和强 `ETag`（大小 + 纳秒级修改时间）；未变化时返回 `304`。
+- 目录列表：需要鉴权时为 `Cache-Control: private, no-cache`，`PUBLIC_DIR_LIST=true` 时为 `no-cache`。
+- 错误响应（`401`、`404` 等）：`Cache-Control: no-store`。
+
 ### 内容协商（GET 目录）
 
 | 请求 | 响应格式 |

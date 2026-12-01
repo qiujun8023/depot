@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newServer(t *testing.T) (http.Handler, string) {
@@ -255,8 +256,8 @@ func TestGetDirectoryHTMLWhenPublicDirListEnabled(t *testing.T) {
 	if !strings.Contains(rr.Body.String(), "a.txt") {
 		t.Fatalf("body missing a.txt: %s", rr.Body.String())
 	}
-	if got := rr.Header().Get("Cache-Control"); got != "" {
-		t.Fatalf("public directory Cache-Control = %q, want empty", got)
+	if got := rr.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("public directory Cache-Control = %q, want no-cache", got)
 	}
 	if varies := rr.Header().Values("Vary"); slices.Contains(varies, "Authorization") {
 		t.Fatalf("public directory Vary = %v, should not include Authorization", varies)
@@ -280,8 +281,8 @@ func TestGetDirectoryRequiresBasicAuthByDefault(t *testing.T) {
 		if got := rr.Header().Get("WWW-Authenticate"); got != wantChallenge {
 			t.Fatalf("WWW-Authenticate = %q, want %q", got, wantChallenge)
 		}
-		if got := rr.Header().Get("Cache-Control"); got != "private" {
-			t.Fatalf("Cache-Control = %q, want private", got)
+		if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", got)
 		}
 		if varies := rr.Header().Values("Vary"); !slices.Contains(varies, "Accept") || !slices.Contains(varies, "Authorization") {
 			t.Fatalf("Vary = %v, want Accept and Authorization", varies)
@@ -419,8 +420,8 @@ func TestAuthenticatedDirectoryListingHeaders(t *testing.T) {
 					if got := rr.Header().Get("Content-Type"); !strings.HasPrefix(got, contentType) {
 						t.Fatalf("Content-Type = %q, want %q", got, contentType)
 					}
-					if got := rr.Header().Get("Cache-Control"); got != "private" {
-						t.Fatalf("Cache-Control = %q, want private", got)
+					if got := rr.Header().Get("Cache-Control"); got != "private, no-cache" {
+						t.Fatalf("Cache-Control = %q, want private, no-cache", got)
 					}
 					if varies := rr.Header().Values("Vary"); !slices.Contains(varies, "Accept") || !slices.Contains(varies, "Authorization") {
 						t.Fatalf("Vary = %v, want Accept and Authorization", varies)
@@ -457,8 +458,8 @@ func TestGetDirectoryIndexHTMLByDefault(t *testing.T) {
 	if strings.Contains(body, "a.txt") {
 		t.Fatalf("directory listing rendered instead of index.html: %s", body)
 	}
-	if got := rr.Header().Get("Cache-Control"); got != "" {
-		t.Fatalf("public index.html Cache-Control = %q, want empty", got)
+	if got := rr.Header().Get("Cache-Control"); got != "no-cache" || rr.Header().Get("ETag") == "" {
+		t.Fatalf("index.html Cache-Control = %q, ETag = %q; want no-cache with an ETag", got, rr.Header().Get("ETag"))
 	}
 	if varies := rr.Header().Values("Vary"); slices.Contains(varies, "Authorization") {
 		t.Fatalf("public index.html Vary = %v, should not include Authorization", varies)
@@ -840,14 +841,53 @@ func TestParseBoolEnv(t *testing.T) {
 	}
 }
 
-func TestGetHTMLFileRevalidates(t *testing.T) {
+func TestFileCacheHeaders(t *testing.T) {
 	server, dataDir := newServer(t)
-	os.WriteFile(filepath.Join(dataDir, "page.html"), []byte("<h1>v1</h1>"), 0o644)
-	os.WriteFile(filepath.Join(dataDir, "app.js"), []byte("1"), 0o644)
-	if got := do(t, server, http.MethodGet, "/page.html", nil, false).Header().Get("Cache-Control"); got != "no-cache" {
-		t.Fatalf("html Cache-Control = %q, want no-cache", got)
+	file := filepath.Join(dataDir, "app.js")
+	os.WriteFile(file, []byte("v1"), 0o644)
+
+	rr := do(t, server, http.MethodGet, "/app.js", nil, false)
+	etag := rr.Header().Get("ETag")
+	if got := rr.Header().Get("Cache-Control"); got != "no-cache" || etag == "" || strings.HasPrefix(etag, "W/") {
+		t.Fatalf("Cache-Control = %q, ETag = %q; want no-cache with a strong ETag", got, etag)
 	}
-	if got := do(t, server, http.MethodGet, "/app.js", nil, false).Header().Get("Cache-Control"); got != "" {
-		t.Fatalf("static asset Cache-Control = %q, want empty", got)
+
+	// Revalidation: unchanged file -> 304.
+	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	req.Header.Set("If-None-Match", etag)
+	rr = httptest.NewRecorder()
+	server.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNotModified {
+		t.Fatalf("If-None-Match status = %d, want 304", rr.Code)
+	}
+
+	// An overwrite within the same second keeps Last-Modified but must change the ETag.
+	info, _ := os.Stat(file)
+	os.WriteFile(file, []byte("v2"), 0o644)
+	os.Chtimes(file, info.ModTime(), info.ModTime().Truncate(time.Second).Add(500*time.Millisecond))
+	req = httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	req.Header.Set("If-None-Match", etag)
+	rr = httptest.NewRecorder()
+	server.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != "v2" {
+		t.Fatalf("after same-second overwrite: status %d body %q, want fresh 200", rr.Code, rr.Body.String())
+	}
+}
+
+func TestErrorResponsesAreNotStored(t *testing.T) {
+	server, _ := newServer(t)
+	for _, c := range []struct {
+		method, target string
+		auth           bool
+		want           int
+	}{
+		{http.MethodGet, "/missing.html", false, http.StatusNotFound},
+		{http.MethodDelete, "/missing.txt", true, http.StatusNotFound},
+		{http.MethodPut, "/x.txt", false, http.StatusUnauthorized},
+	} {
+		rr := do(t, server, c.method, c.target, strings.NewReader("x"), c.auth)
+		if rr.Code != c.want || rr.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s %s: status %d Cache-Control %q, want %d no-store", c.method, c.target, rr.Code, rr.Header().Get("Cache-Control"), c.want)
+		}
 	}
 }

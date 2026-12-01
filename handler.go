@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -27,8 +28,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeError 写 JSON 错误；错误响应一律 no-store，避免先访问后上传时浏览器沿用缓存的 404/401
 func writeError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// setFileCacheHeaders 设置文件的缓存策略：文件可在原路径覆盖，所以每次使用前都要向服务器确认（no-cache），
+// 未变化时只回 304。ETag 取大小 + 纳秒级修改时间，弥补 Last-Modified 只有秒级精度、同一秒内覆盖会误判未变化的问题；
+// 用强 ETag，断点续传的 If-Range 才能匹配。
+func setFileCacheHeaders(w http.ResponseWriter, info os.FileInfo) {
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", fmt.Sprintf(`"%x-%x"`, info.Size(), info.ModTime().UnixNano()))
 }
 
 // resolvePath 将 URL 路径解析为绝对文件系统路径，防止路径穿越
@@ -87,6 +98,7 @@ func (h *handler) handleGet(w http.ResponseWriter, r *http.Request) {
 	info, err := os.Stat(fsPath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			w.Header().Set("Cache-Control", "no-store")
 			http.NotFound(w, r)
 		} else {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -115,11 +127,7 @@ func (h *handler) handleGet(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	log.Printf("%s /%s", r.Method, urlPath)
-	if ext := strings.ToLower(path.Ext(info.Name())); ext == ".html" || ext == ".htm" {
-		// HTML pages are republished in place; make browsers revalidate (a cheap 304) instead of
-		// showing a heuristically cached old copy.
-		w.Header().Set("Cache-Control", "no-cache")
-	}
+	setFileCacheHeaders(w, info)
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
@@ -193,6 +201,7 @@ func (h *handler) serveDir(w http.ResponseWriter, r *http.Request, fsPath, urlPa
 		if info, err := os.Stat(indexPath); err == nil {
 			if !info.IsDir() {
 				log.Printf("%s /%s", r.Method, urlPath)
+				setFileCacheHeaders(w, info)
 				http.ServeFile(w, r, indexPath)
 				return
 			}
@@ -202,12 +211,15 @@ func (h *handler) serveDir(w http.ResponseWriter, r *http.Request, fsPath, urlPa
 		}
 	}
 
+	// 目录内容变化最频繁：每次都要确认；需鉴权的列表另加 private，不进共享缓存
 	if !h.publicDirList {
 		w.Header().Add("Vary", "Authorization")
-		w.Header().Set("Cache-Control", "private")
+		w.Header().Set("Cache-Control", "private, no-cache")
 		if !requireDirListAuth(w, r, h.token) {
 			return
 		}
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
 	}
 	log.Printf("%s /%s", r.Method, urlPath)
 

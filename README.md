@@ -39,6 +39,14 @@ CORS is enabled by default for all routes. The server allows any origin (`Access
 
 Authenticated requests (writes, and directory listings when `PUBLIC_DIR_LIST=false`) still require the `Authorization` header.
 
+### Caching
+
+Files can be overwritten in place, so clients must revalidate before every use:
+
+- Files (including directory `index.html`): `Cache-Control: no-cache` with `Last-Modified` and a strong `ETag` (size + nanosecond modification time); unchanged files return `304`.
+- Directory listings: `Cache-Control: private, no-cache` when authentication is required, `no-cache` when `PUBLIC_DIR_LIST=true`.
+- Error responses (`401`, `404`, …): `Cache-Control: no-store`.
+
 ### Content negotiation (GET on a directory)
 
 | Request | Response |
