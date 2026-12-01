@@ -839,3 +839,15 @@ func TestParseBoolEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestGetHTMLFileRevalidates(t *testing.T) {
+	server, dataDir := newServer(t)
+	os.WriteFile(filepath.Join(dataDir, "page.html"), []byte("<h1>v1</h1>"), 0o644)
+	os.WriteFile(filepath.Join(dataDir, "app.js"), []byte("1"), 0o644)
+	if got := do(t, server, http.MethodGet, "/page.html", nil, false).Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("html Cache-Control = %q, want no-cache", got)
+	}
+	if got := do(t, server, http.MethodGet, "/app.js", nil, false).Header().Get("Cache-Control"); got != "" {
+		t.Fatalf("static asset Cache-Control = %q, want empty", got)
+	}
+}

@@ -115,6 +115,11 @@ func (h *handler) handleGet(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 	log.Printf("%s /%s", r.Method, urlPath)
+	if ext := strings.ToLower(path.Ext(info.Name())); ext == ".html" || ext == ".htm" {
+		// HTML pages are republished in place; make browsers revalidate (a cheap 304) instead of
+		// showing a heuristically cached old copy.
+		w.Header().Set("Cache-Control", "no-cache")
+	}
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
